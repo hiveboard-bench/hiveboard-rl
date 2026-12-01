@@ -61,6 +61,9 @@ env_cfg, agent_cfg = resolve_task_config(args.task, "rsl_rl_cfg_entry_point")
 env_cfg.scene.num_envs = min(args.num_envs, args.episodes)
 env_cfg.seed = args.seed
 reset_cfg = env_cfg.events.reset_from_bank
+stages = getattr(env_cfg.task, "stages", ())
+if stages:
+    reset_cfg.params["mid_start_prob"] = 0.0
 if expert:
     env_cfg.actions.arm_action.command = args.command
     env_cfg.terminations.expert_drift = None
@@ -175,6 +178,8 @@ with launch_simulation(env_cfg, args):
         "prev_q": robot.data.joint_pos.torch[:, arm_ids].clone(),
         "bank_index": bank_term.index.clone(),
     }
+    if stages:
+        stats["stage_reached"] = torch.zeros(n_envs, dtype=torch.long, device=dev)
     step_count = torch.zeros(n_envs, dtype=torch.long, device=dev)
     env0_episodes = []
     env0_start = total_steps = 0
@@ -196,7 +201,6 @@ with launch_simulation(env_cfg, args):
         while len(episodes) < args.episodes:
             dist, ang = mdp.tcp_grasp_error(uenv)
             progress = mdp.mechanism_progress(uenv)
-            opened = mdp.succeeded(uenv)
             stats["reached"] |= dist < mdp.HOLD_DIST
             held = mdp.held(uenv)
             first_hold = held & stats["grasp_wrist"].isnan()
@@ -204,15 +208,17 @@ with launch_simulation(env_cfg, args):
                 first_hold, arm_ids[wrist_col]
             ]
             stats["grasped"] |= held
-            stats["opened_any"] |= opened
+            if not stages:
+                opened = mdp.succeeded(uenv)
+                stats["opened_any"] |= opened
+                credited = opened & mdp.opening_credited(uenv, held, stats["grasped"])
+                new = credited & ~stats["success"]
+                stats["t_success"][new] = step_count[new] * dt
+                stats["success"] |= credited
             stats["clear"] = mdp.released_and_clear(uenv)
             stats["end_progress"] = progress.clone()
             stats["end_tcp_dist"] = dist.clone()
             stats["end_pad_force"] = mdp.pad_force(uenv).max(dim=-1).values
-            credited = opened & mdp.opening_credited(uenv, held, stats["grasped"])
-            new = credited & ~stats["success"]
-            stats["t_success"][new] = step_count[new] * dt
-            stats["success"] |= credited
             stats["max_progress"] = torch.maximum(stats["max_progress"], progress)
             turning = held & (progress > 0.05) & (progress < 0.95)
             stats["turn_rate_sum"] += mdp.mechanism_state(uenv)[:, 1].abs() * turning
@@ -278,6 +284,15 @@ with launch_simulation(env_cfg, args):
                 policy.reset(dones)
             step_count += 1
             total_steps += 1
+            if stages:
+                stage = uenv.extras["stage_reached"]
+                solved = stage == len(stages)
+                new = solved & ~stats["success"]
+                stats["t_success"][new] = step_count[new] * dt
+                stats["success"] |= solved
+                stats["stage_reached"].copy_(stage)
+                stats["end_progress"] = stage / len(stages)
+                stats["max_progress"] = stats["end_progress"]
             invalid = uenv.termination_manager.get_term("invalid")
             for i in dones.nonzero(as_tuple=False).flatten().tolist():
                 if len(episodes) >= args.episodes:
@@ -288,7 +303,8 @@ with launch_simulation(env_cfg, args):
                             "start_s": env0_start * dt,
                             "end_s": total_steps * dt,
                             "success": bool(stats["success"][0]),
-                            "complete": bool(stats["success"][0] and stats["clear"][0]),
+                            "complete": bool(stats["success"][0])
+                            and (bool(stages) or bool(stats["clear"][0])),
                             "end_progress": float(stats["end_progress"][0]),
                             "end_tcp_dist_m": float(stats["end_tcp_dist"][0]),
                         }
@@ -298,7 +314,10 @@ with launch_simulation(env_cfg, args):
                 episodes.append(
                     {
                         "success": bool(stats["success"][i]),
-                        "opened_any": bool(stats["opened_any"][i]),
+                        **(
+                            {"stage_reached": int(stats["stage_reached"][i])} if stages
+                            else {"opened_any": bool(stats["opened_any"][i])}
+                        ),
                         "released_clear_at_end": bool(stats["clear"][i]),
                         "end_progress": float(stats["end_progress"][i]),
                         "end_tcp_dist_m": float(stats["end_tcp_dist"][i]),
@@ -453,6 +472,9 @@ summary = {
         "ci95_halfwidth": 1.96 * t_std / math.sqrt(len(times)) if len(times) > 1 else float("nan"),
     },
     "stage_rates": {
+        label: sum(e["stage_reached"] >= i for e in episodes) / n
+        for i, label in enumerate(stages, 1)
+    } if stages else {
         "reached": sum(e["reached"] for e in episodes) / n,
         "grasped": sum(e["grasped"] for e in episodes) / n,
         "opened_held": successes / n,
@@ -506,18 +528,13 @@ if args.video:
             f" (end progress {e['end_progress']:.2f},"
             f" TCP {e['end_tcp_dist_m']:.3f} m from the target)"
         )
-stages = summary["stage_rates"]
+rates = summary["stage_rates"]
 sq, lat = summary["pad_squeeze_n_p50_p99"], summary["pad_lateral_n_p50_p99"]
 print(f"\n=== {args.task} | {os.path.basename(source)} ===")
 print(f"success      {successes}/{n} = {successes / n:.1%}  (95% Wilson [{lo:.1%}, {hi:.1%}])")
 print(f"reliability  >= {reliability:.1%} at 95% confidence (Clopper-Pearson)")
-print(f"time         {t_mean:.2f} +/- {t_std:.2f} s to open")
-print(
-    f"stages       reached {stages['reached']:.1%} | grasped {stages['grasped']:.1%}"
-    f" | opened held {stages['opened_held']:.1%} (any means {stages['opened_any']:.1%})"
-    f" | released & clear at end {stages['released_clear_at_end']:.1%}"
-)
-print(f"complete     {stages['complete']:.1%} (opened while held, then released and clear)")
+print(f"time         {t_mean:.2f} +/- {t_std:.2f} s to goal")
+print("stage rates  " + " | ".join(f"{label} {rate:.1%}" for label, rate in rates.items()))
 print(
     f"progress     mean max {summary['mean_max_progress']:.3f}"
     f" | peak pad force {summary['max_pad_force_n']:.1f} N"

@@ -45,7 +45,6 @@ play:
     mechanism_physics_material: null
     reset_from_bank: {params: {mid_start_prob: 0.0}}
   terminations: {expert_drift: null, expert_mechanism_lag: null}
-  viewer: {origin_type: env, env_index: 0, eye: [0.75, -0.75, 1.02], lookat: [0.9, 0.0, 0.68]}
 expert:
   events:
     arm_delay: null

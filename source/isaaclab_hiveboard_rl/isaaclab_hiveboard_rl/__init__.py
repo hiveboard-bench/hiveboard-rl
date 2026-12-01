@@ -11,7 +11,7 @@ def camel(name):
 
 robots = os.listdir(os.path.join(env.REPO_ROOT, "configs", "robots"))
 for robot in sorted(name.removesuffix(".yaml") for name in robots):
-    for task in sorted(env.board.TASKS):
+    for task in sorted(env.tasks_for(robot)):
         for mode, suffix in (("train", ""), ("play", "-Play")):
             gym.register(
                 id=f"Isaac-HiveBoard-{camel(robot)}-{camel(task)}-RL{suffix}-v0",

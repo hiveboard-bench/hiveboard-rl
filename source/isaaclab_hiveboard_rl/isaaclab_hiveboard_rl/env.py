@@ -23,12 +23,12 @@ from isaaclab.utils.configclass import configclass
 
 from isaaclab_rl.rsl_rl import RslRlMLPModelCfg, RslRlOnPolicyRunnerCfg, RslRlPpoAlgorithmCfg
 
+from isaaclab_hiveboard import tasks_full
 from isaaclab_hiveboard import tasks_simple as board
 from isaaclab_hiveboard.tasks_simple import (
     all_ids,
     mechanism_asset,
     mechanism_joint_id,
-    mechanism_position,
     write_mechanism_position,
 )
 
@@ -42,7 +42,32 @@ HOLD_ANG = 0.35
 ARM_COMMANDS = ("increment", "absolute_integrated", "absolute", "relative_integrated", "relative")
 
 
+def tasks_for(robot):
+    return [
+        name for module in (board, tasks_full) for name, task in module.TASKS.items()
+        if task.robot in (None, robot)
+    ]
+
+
+def task_module(name):
+    return tasks_full if name in tasks_full.TASKS else board
+
+
+def bank_memory(task):
+    if task.name in tasks_full.TASKS:
+        return task.stage_memory
+    return () if task.persistent_goal else ("goal_reached",)
+
+
+def mechanism_position(env):
+    measure = getattr(env.cfg.task, "measure", None)
+    return measure(env, rate=False) if measure else board.mechanism_position(env)
+
+
 def mechanism_rate(env):
+    measure = getattr(env.cfg.task, "measure", None)
+    if measure:
+        return measure(env, rate=True)
     if env.cfg.task.asset.joint is None:
         root, body = mechanism_asset(env).data, env.scene["manipuland"].data
         delta = body.root_pos_w.torch - root.root_pos_w.torch
@@ -287,8 +312,15 @@ def _at_goal(env):
     return board.opening_sign(env) * (task.target - mechanism_position(env)) <= task.tolerance
 
 
+def scored_time_out(env):
+    env.extras["stage_reached"] = tasks_full.stage_progress(env).clone()
+    return base_mdp.time_out(env)
+
+
 def succeeded(env):
     task = env.cfg.task
+    if task.name in tasks_full.TASKS:
+        return env.stage_index == len(task.stages)
     reached = _at_goal(env)
     if task.persistent_goal:
         return reached
@@ -302,8 +334,12 @@ def released_and_clear(env, min_distance=0.06, max_force=1.0):
         let_go = torch.ones_like(dist, dtype=torch.bool)
     else:
         let_go = _gripper_closed(env) == 0.0
+    reached = succeeded(env)
+    if env.cfg.task.name in tasks_full.TASKS and env.cfg.task.persistent_goal:
+        retained = env.cfg.task.retained
+        reached = reached & (retained(env) if retained else _at_goal(env))
     return (
-        succeeded(env)
+        reached
         & let_go
         & (pad_force(env).max(dim=-1).values < max_force)
         & (dist >= min_distance)
@@ -473,8 +509,11 @@ class ExpertBank:
                 "manipuland_pose_env", "manipuland_velocity",
             ):
                 setattr(self, name, bank[name].float())
-        if "goal_reached" in bank:
-            self.goal_reached = bank["goal_reached"].bool()
+        if "mechanism_joint_pos" in bank:
+            self.joint_pos = bank["mechanism_joint_pos"]
+            self.joint_vel = bank["mechanism_joint_vel"]
+        for name in bank_memory(task_module(task).TASKS[task]):
+            setattr(self, name, bank[name])
         assert list(meta["dynamics"]) == list(board.DYNAMICS), path
         self.dynamics = bank["dynamics"].float()
         column = list(meta["expert_diversity"]).index("turn_rate")
@@ -534,8 +573,9 @@ class reset_from_expert_bank(ManagerTermBase):
             env.scene["robot"].write_joint_position_to_sim_index(
                 position=home, joint_ids=self._arm_ids, env_ids=ids
             )
-            closed = torch.full((len(ids),), env.cfg.task.start, device=env.device)
-            write_mechanism_position(env, ids, closed)
+            if env.cfg.task.asset.manipuland_usd is None:
+                closed = torch.full((len(ids),), env.cfg.task.start, device=env.device)
+                write_mechanism_position(env, ids, closed)
             return
         draw = torch.randint(0, self.bank.size, (len(ids),), device=env.device)
         self.write_start_state(env, ids, draw)
@@ -557,7 +597,8 @@ class reset_from_expert_bank(ManagerTermBase):
         mechanism.write_root_velocity_to_sim_index(
             root_velocity=torch.zeros(len(ids), 6, device=env.device), env_ids=ids
         )
-        write_mechanism_position(env, ids, self.bank.position0[draw])
+        if env.cfg.task.asset.manipuland_usd is None:
+            write_mechanism_position(env, ids, self.bank.position0[draw])
         env.dynamics_term.write(ids, self.bank.dynamics[draw])
         if env.cfg.task.asset.manipuland_usd is not None:
             pose = self.bank.manipuland_pose_env0[draw].clone()
@@ -598,8 +639,20 @@ class reset_from_expert_bank(ManagerTermBase):
             joint_ids=self._hand_ids,
             env_ids=ids,
         )
-        rate = (bank.position[draw, nxt] - bank.position[draw, prev]) / span[:, 0]
-        write_mechanism_position(env, ids, bank.position[draw, b], rate)
+        if hasattr(bank, "joint_pos"):
+            mechanism = mechanism_asset(env)
+            mechanism.write_joint_position_to_sim_index(
+                position=bank.joint_pos[draw, b], env_ids=ids
+            )
+            mechanism.write_joint_velocity_to_sim_index(
+                velocity=bank.joint_vel[draw, b], env_ids=ids
+            )
+        for name in bank_memory(env.cfg.task):
+            getattr(env, name)[ids] = getattr(bank, name)[draw, b]
+        task = env.cfg.task
+        if task.name not in tasks_full.TASKS and task.asset.manipuland_usd is None:
+            rate = (bank.position[draw, nxt] - bank.position[draw, prev]) / span[:, 0]
+            write_mechanism_position(env, ids, bank.position[draw, b], rate)
         if env.cfg.task.asset.manipuland_usd is not None:
             pose = bank.manipuland_pose_env[draw, b].clone()
             pose[:, :3] += env.scene.env_origins[ids]
@@ -607,8 +660,6 @@ class reset_from_expert_bank(ManagerTermBase):
             env.scene["manipuland"].write_root_velocity_to_sim_index(
                 root_velocity=bank.manipuland_velocity[draw, b], env_ids=ids
             )
-        if not env.cfg.task.persistent_goal:
-            env.goal_reached[ids] = bank.goal_reached[draw, b]
 
 
 class reset_from_expert_bank_in_order(reset_from_expert_bank):
@@ -927,12 +978,14 @@ def bank_path(robot, task):
 def compose(robot_name, task_name, mode):
     robot = load(f"robots/{robot_name}")
     layers = (load("train"), robot)
-    cfg = board.build(EnvCfg(), robot_name, task_name)
+    cfg = task_module(task_name).build(EnvCfg(), robot_name, task_name)
     for layer in layers:
         merge(cfg, layer.get("env", {}))
     asset = cfg.task.asset
     merge(cfg.viewer, {"asset_name": asset.name, **asset.viewer})
     obs, events = cfg.observations, cfg.events
+    if task_name in tasks_full.TASKS:
+        cfg.terminations.time_out.func = scored_time_out
     if asset.grip_width is not None and cfg.robot.gripper_width_scale is not None:
         obs.policy.gripper_object.params["moved_above"] += (
             max(cfg.robot.gripper_close.values())

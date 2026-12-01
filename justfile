@@ -45,8 +45,9 @@ test:
 [script]
 all threshold="0.8" *args:
     set -eu
-    tasks=$(uv run python -c "from isaaclab_hiveboard.tasks_simple import TASKS; print(*TASKS)")
+    select_tasks="from isaaclab_hiveboard_rl.env import tasks_for"
     for robot in $(ls configs/robots | sed 's/.yaml//'); do
+        tasks=$(uv run python -c "$select_tasks; print(*tasks_for('$robot'))")
         for task in $tasks; do
             just --set robot "$robot" --set task "$task" bank || continue
             bank="logs/expert_bank/${robot}_${task}.pt"

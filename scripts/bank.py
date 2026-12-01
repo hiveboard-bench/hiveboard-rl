@@ -19,7 +19,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--robot", default="anymal")
 parser.add_argument(
     "--task", default="open_ball_valve_simple",
-    help="simplified single-goal task from core tasks_simple.TASKS",
+    help="simple skill or full benchmark condition",
 )
 parser.add_argument("--num_envs", type=int, default=512)
 parser.add_argument("--num_trajectories", type=int, default=5000)
@@ -44,14 +44,16 @@ arm = list(profile.arm_joint_names)
 env_cfg.sim.physics = env_cfg.sim.physics.newton_mjwarp
 env_cfg.scene.num_envs = args.num_envs
 env_cfg.seed = args.seed
-env_cfg.episode_length_s += 1.0
+stages = getattr(env_cfg.task, "stages", ())
+if not stages:
+    env_cfg.episode_length_s += 1.0
 env_cfg.observations.teacher = None
 env_cfg.observations.policy.rate = None
 env_cfg.observations.policy.episode_time = None
 env_cfg.rewards = {}
 env_cfg.terminations = {"time_out": env_cfg.terminations.time_out}
 env_cfg.recorders = RecorderManagerBaseCfg()
-max_open_s = mdp.board.expert(env_cfg)
+max_open_s = mdp.task_module(args.task).expert(env_cfg)
 env_cfg.commands.reference = None
 actuators = dict(env_cfg.scene.robot.actuators)
 for name in profile.actuator_groups:
@@ -124,11 +126,13 @@ with launch_simulation(env_cfg, args):
             "slow",
             "not_clear",
             "complete",
-            "opened_held",
-            "opened_any",
         )
     }
     stats["wall_s"] = 0.0
+    if stages:
+        stats["stage_counts"] = dict.fromkeys(stages, 0)
+    else:
+        stats.update(opened_held=0, opened_any=0)
     for wave in range(args.max_waves):
         t0 = time.perf_counter()
         env.reset()
@@ -167,9 +171,10 @@ with launch_simulation(env_cfg, args):
         }
         if manipuland is not None:
             steps.update(manipuland_pose_env=[], manipuland_velocity=[])
-        if not env_cfg.task.persistent_goal:
-            steps["goal_reached"] = []
-        opened_held = torch.zeros(n_envs, dtype=torch.bool, device=dev)
+        steps.update((name, []) for name in mdp.bank_memory(env.cfg.task))
+        if stages and mechanism.num_joints:
+            steps.update(mechanism_joint_pos=[], mechanism_joint_vel=[])
+        solved = torch.zeros(n_envs, dtype=torch.bool, device=dev)
         ever_held = torch.zeros(n_envs, dtype=torch.bool, device=dev)
         opened_any = torch.zeros(n_envs, dtype=torch.bool, device=dev)
         fallback = torch.zeros(n_envs, dtype=torch.bool, device=dev)
@@ -232,32 +237,45 @@ with launch_simulation(env_cfg, args):
                     steps["manipuland_velocity"].append(
                         manipuland.data.root_vel_w.torch.clone()
                     )
-                if not env_cfg.task.persistent_goal:
-                    steps["goal_reached"].append(mdp.succeeded(env).clone())
+                for name in mdp.bank_memory(env.cfg.task):
+                    steps[name].append(getattr(env, name).clone())
+                if "mechanism_joint_pos" in steps:
+                    steps["mechanism_joint_pos"].append(mechanism.data.joint_pos.torch.clone())
+                    steps["mechanism_joint_vel"].append(mechanism.data.joint_vel.torch.clone())
                 env.step(action)
-                held = mdp.held(env)
-                is_open = mdp.succeeded(env)
-                ever_held |= held
-                opened_any |= is_open
-                best_progress = torch.maximum(best_progress, mdp.mechanism_progress(env))
-                now_open = is_open & mdp.opening_credited(env, held, ever_held) & ~opened_held
+                if stages:
+                    stage = env.extras["stage_reached"]
+                    credited = stage == len(stages)
+                    progress = stage / len(stages)
+                else:
+                    held = mdp.held(env)
+                    is_open = mdp.succeeded(env)
+                    ever_held |= held
+                    opened_any |= is_open
+                    credited = is_open & mdp.opening_credited(env, held, ever_held)
+                    progress = mdp.mechanism_progress(env)
+                best_progress = torch.maximum(best_progress, progress)
+                now_open = credited & ~solved
                 t_open[now_open] = (t + 1) * env.step_dt
-                opened_held |= now_open
+                solved |= credited
                 fallback |= command.expert_fallback()
         wave_s = time.perf_counter() - t0
-        ok = opened_held & ~fallback & clear
+        ok = solved & ~fallback & clear
         slow = ok & (t_open > max_open_s)
         ok &= ~slow
         counts = {
-            "successes": opened_held,
-            "fallback": opened_held & fallback,
+            "successes": solved,
+            "fallback": solved & fallback,
             "kept": ok,
             "slow": slow,
-            "not_clear": opened_held & ~fallback & ~clear,
-            "complete": opened_held & clear,
-            "opened_held": opened_held,
-            "opened_any": opened_any,
+            "not_clear": solved & ~fallback & ~clear,
+            "complete": solved if stages else solved & clear,
         }
+        if stages:
+            for i, label in enumerate(stages, 1):
+                stats["stage_counts"][label] += int((stage >= i).sum())
+        else:
+            counts.update(opened_held=solved, opened_any=opened_any)
         for key, value in counts.items():
             counts[key] = int(value.sum())
             stats[key] += counts[key]
@@ -283,12 +301,14 @@ with launch_simulation(env_cfg, args):
         sampled["progress"].append(best_progress.cpu())
         sampled["grasp_in_frame"].append(grasp_in_frame.cpu())
         print(
-            f"[BANK] wave {wave}: {counts['opened_held']}/{n_envs} opened while held, "
+            f"[BANK] wave {wave}: {counts['successes']}/{n_envs} reached the goal, "
             f"{counts['fallback']} discarded for a fallback, "
             f"{counts['not_clear']} not released and clear at the end, "
-            f"{counts['slow']} opened too late, in {wave_s:.1f}s; kept {stats['kept']}",
+            f"{counts['slow']} too late, in {wave_s:.1f}s; kept {stats['kept']}",
             flush=True,
         )
+        if stages:
+            print(f"[BANK] cumulative stages: {stats['stage_counts']}", flush=True)
         if stats["kept"] >= args.num_trajectories:
             break
     n = stats["episodes"]
@@ -325,7 +345,7 @@ with launch_simulation(env_cfg, args):
         flush=True,
     )
     t = bank["t_open"]
-    print(f"[BANK] time to open {t.mean():.2f} +/- {t.std():.2f}s", flush=True)
+    print(f"[BANK] time to goal {t.mean():.2f} +/- {t.std():.2f}s", flush=True)
     g = torch.cat(sampled["grasp_in_frame"])
     g = g[~g[:, 0].isnan()]
     g[:, 3:] *= torch.where(g[:, 6:7] < 0, -1.0, 1.0)

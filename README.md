@@ -45,8 +45,9 @@ just bc path/to/demos.pt           # behavior cloning warm start
 just all                           # every robot and task, gated on expert success
 ```
 
-Select a robot and task with `RL_ROBOT=anymal RL_TASK=open_ball_valve_simple`. Every robot with
-a `configs/robots/<robot>.yaml` is registered with every core task.
+Select a robot and task with `RL_ROBOT=anymal RL_TASK=open_ball_valve_simple`. 
+
+Simple tasks are single-goal skills, while full tasks are the ones listed in the [Docs](https://hiveboard-bench.github.io/hivedocs/benchmark/tasks). The latter are divided in stages, e.g. prepare, execute, finish. Check each tasks experts to see this handcrafted solutions as referneces. 
 
 ## Method
 
@@ -82,7 +83,8 @@ Environments and support expansion can also be verified at
 ## Adding a task
 
 1. Generate its Newton USD with `just assets`.
-2. Add an `AssetCfg` and a `TaskCfg` in core `isaaclab_hiveboard/tasks_simple.py`.
+2. Define a single-goal skill in core `isaaclab_hiveboard/tasks_simple.py` or an full
+   benchmark condition in `isaaclab_hiveboard/tasks_full.py`.
 3. `just bank` checks expert success. Train only above the gate.
 
 It is expected that a new kind of motion adds one method to the core `expert()`.Then, assets with that motion ought to reuse it.
