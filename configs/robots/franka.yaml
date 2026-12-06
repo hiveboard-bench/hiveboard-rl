@@ -82,6 +82,29 @@ tasks:
       viewer:
         eye: [0.90, -0.55, 0.50]
         lookat: [0.60, 0.00, 0.10]
+  turn_key_simple:
+    env:
+      pinch_finger_pos: null
+      actions:
+        arm_action: {scale: 0.03}
+      events:
+        reset_from_bank:
+          params: {grasp_reset_offset: null, grasp_reset_ramp: null, grasp_reset_choices: null}
+      observations:
+        teacher:
+          expert_gripper: {params: {follow_release: false}}
+      terminations:
+        expert_drift: {params: {max_error: 0.3}}
+        expert_mechanism_lag: {params: {max_error: 0.3}}
+      rewards:
+        smooth_approach:
+          _target_: isaaclab.managers.RewardTermCfg
+          func: isaaclab_hiveboard_rl.env:key_smooth_approach
+          weight: 3.0
+          params: {speed_limit: 0.08}
+        track_expert_gripper:
+          func: isaaclab_hiveboard_rl.env:key_gripper_timing
+          params: {std: 0.008, rot_std: 0.2}
   switch_circuit_breaker_simple:
     env:
       pinch_finger_pos: null

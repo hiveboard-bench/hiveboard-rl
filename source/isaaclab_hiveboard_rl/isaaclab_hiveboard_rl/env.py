@@ -385,6 +385,8 @@ class registered_mechanism_b(ManagerTermBase):
 
 
 def held(env):
+    if env.cfg.task.name == "turn_key_simple":
+        return lever_gripped(env)
     mode = env.cfg.task.asset.mode
     if mode != "grasp":
         touching = pad_force(env) > CONTACT_FORCE_N
@@ -683,6 +685,11 @@ class reset_from_expert_bank(ManagerTermBase):
         self.bank = ExpertBank(
             cfg.params["path"], env.device, cfg.params["task"], self.robot, env.step_dt
         )
+        choices = cfg.params.get("grasp_reset_choices")
+        self.grasp_reset_choices = (
+            torch.tensor(choices, dtype=torch.long, device=env.device)
+            if choices is not None else None
+        )
         self.index = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
         self.start_step = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
         robot = env.scene["robot"]
@@ -693,7 +700,10 @@ class reset_from_expert_bank(ManagerTermBase):
         env.expert_bank_term = self
         print(f"[INFO] Expert bank: {self.bank.size} trajectories from {cfg.params['path']}")
 
-    def __call__(self, env, env_ids, path, task, mid_start_prob, standard):
+    def __call__(
+        self, env, env_ids, path, task, mid_start_prob, standard,
+        grasp_reset_offset=None, grasp_reset_ramp=None, grasp_reset_choices=None,
+    ):
         ids = all_ids(env, env_ids)
         if standard:
             self.index[ids] = 0
@@ -711,9 +721,25 @@ class reset_from_expert_bank(ManagerTermBase):
         if mid_start_prob > 0.0:
             mid = torch.rand(len(ids), device=env.device) < mid_start_prob
             if torch.any(mid):
-                last = self.bank.retreat_step[draw[mid]] - self.bank.idle_shift[draw[mid]]
-                step = (torch.rand(int(mid.sum()), device=env.device) * (last + 1).float()).long()
-                self.write_mid_state(env, ids[mid], draw[mid], step)
+                picks = draw[mid]
+                if grasp_reset_offset is None:
+                    last = self.bank.retreat_step[picks] - self.bank.idle_shift[picks]
+                    step = (torch.rand(len(picks), device=env.device) * (last + 1).float()).long()
+                    self.write_mid_state(env, ids[mid], picks, step)
+                else:
+                    offset = grasp_reset_offset
+                    if grasp_reset_ramp is not None:
+                        extra, duration = grasp_reset_ramp
+                        fraction = min(env.common_step_counter / duration, 1.0)
+                        offset += round(extra * (1.0 - fraction))
+                    if self.grasp_reset_choices is not None:
+                        choice = torch.randint(
+                            len(self.grasp_reset_choices), picks.shape, device=env.device
+                        )
+                        offset = self.grasp_reset_choices[choice]
+                    step = self.bank.grasp_step[picks] + offset
+                    raw_step = (step + self.bank.idle_shift[picks]).clamp(0, self.bank.q.shape[1] - 1)
+                    self.write_mid_state(env, ids[mid], picks, step.clamp_min(0), raw_step)
 
     def write_start_state(self, env, ids, draw):
         self.index[ids] = draw
@@ -744,10 +770,10 @@ class reset_from_expert_bank(ManagerTermBase):
             env_ids=ids,
         )
 
-    def write_mid_state(self, env, ids, draw, step):
+    def write_mid_state(self, env, ids, draw, step, raw_step=None):
         bank = self.bank
         self.start_step[ids] = step
-        b = bank._bank_step(draw, step)
+        b = bank._bank_step(draw, step) if raw_step is None else raw_step
         prev, nxt = (b - 1).clamp(min=0), (b + 1).clamp(max=bank.q.shape[1] - 1)
         span = ((nxt - prev).clamp(min=1) * bank.dt)[:, None]
         robot = env.scene["robot"]
@@ -787,7 +813,10 @@ class reset_from_expert_bank_in_order(reset_from_expert_bank):
         self.order = torch.randperm(self.bank.size, generator=gen).to(env.device)
         self.cursor = 0
 
-    def __call__(self, env, env_ids, path, task, mid_start_prob, standard, seed):
+    def __call__(
+        self, env, env_ids, path, task, mid_start_prob, standard, seed,
+        grasp_reset_offset=None, grasp_reset_ramp=None, grasp_reset_choices=None,
+    ):
         ids = all_ids(env, env_ids)
         picks = (self.cursor + torch.arange(len(ids), device=env.device)) % len(self.order)
         self.cursor += len(ids)
@@ -880,6 +909,59 @@ def track_expert_contact(env):
 def _expert_closed(env):
     term = env.expert_bank_term
     return term.bank.gripper_closed_reference(term.index, reference_step(env))
+
+
+class key_smooth_approach(ManagerTermBase):
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self.previous_error = torch.full((env.num_envs,), float("nan"), device=env.device)
+        self.previous_tcp = torch.zeros((env.num_envs, 3), device=env.device)
+        self.near = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        self.pinched = torch.zeros_like(self.near)
+
+    def reset(self, env_ids=None):
+        ids = slice(None) if env_ids is None else env_ids
+        self.previous_error[ids] = float("nan")
+        self.near[ids] = False
+        self.pinched[ids] = False
+
+    def __call__(self, env, speed_limit):
+        tcp, quat = tcp_w(env)
+        grasp, grasp_quat = grasp_target_w(env)
+        frames = env.scene["target_frame"].data
+        index = frames.target_frame_names.index("approaching")
+        approach = torch.lerp(grasp, frames.target_pos_w.torch[:, index], 0.35)
+        approach_dist = (tcp - approach).norm(dim=-1)
+        grasp_dist = (tcp - grasp).norm(dim=-1)
+        angle = math_utils.quat_error_magnitude(quat, grasp_quat)
+        near = self.near | (approach_dist < 0.025) | (grasp_dist < 0.04)
+        error = torch.where(near, grasp_dist, approach_dist) + 0.025 * angle
+        valid = self.previous_error.isfinite()
+        comparable = valid & (self.near == near)
+        progress = torch.where(comparable, self.previous_error - error, 0.0)
+        speed = (tcp - self.previous_tcp).norm(dim=-1) / env.step_dt
+        speed = torch.where(valid, speed, 0.0)
+        self.near.copy_(near)
+        self.previous_error.copy_(error)
+        self.previous_tcp.copy_(tcp)
+
+        excess = (speed / speed_limit - 1.0).clamp(0.0, 2.0)
+        ready = (speed <= speed_limit) & (grasp_dist <= 0.01) & (angle <= 0.25)
+        close = _gripper_closed(env) * (2.0 * ready.float() - 1.0)
+        reward = progress / (0.03 * env.step_dt) - 0.25 * near * excess + 0.5 * close
+        self.pinched |= lever_gripped(env)
+        bank = env.expert_bank_term
+        approach_start = bank.start_step <= bank.bank.grasp_step[bank.index]
+        return reward * (approach_start & ~self.pinched)
+
+
+def key_gripper_timing(env, std, rot_std):
+    dist, angle = tcp_grasp_error(env)
+    alignment = torch.exp(-(dist / std).square() - (angle / rot_std).square())
+    closed = _gripper_closed(env)
+    quality = torch.where(lever_gripped(env), 1.0, alignment)
+    grasp = alignment + closed * (2.0 * quality - 1.0)
+    return torch.where(succeeded(env), -closed, grasp)
 
 
 def reach_while_expert_grips(env, std, rot_std=None):
