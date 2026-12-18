@@ -68,6 +68,9 @@ rate_unit = "m_s" if pushing else "rad_s"
 env_cfg.scene.num_envs = min(args.num_envs, args.episodes)
 env_cfg.seed = args.seed
 reset_cfg = env_cfg.events.reset_from_bank
+stages = getattr(env_cfg.task, "stages", ())
+if stages:
+    reset_cfg.params["mid_start_prob"] = 0.0
 if expert:
     env_cfg.actions.arm_action.command = args.command
     env_cfg.terminations.expert_drift = None
@@ -199,6 +202,8 @@ with launch_simulation(env_cfg, args):
         "prev_q": robot.data.joint_pos.torch[:, arm_ids].clone(),
         "bank_index": bank_term.index.clone(),
     }
+    if stages:
+        stats["stage_reached"] = torch.zeros(n_envs, dtype=torch.long, device=dev)
     step_count = torch.zeros(n_envs, dtype=torch.long, device=dev)
     env0_episodes = []
     env0_start = total_steps = 0
@@ -220,7 +225,6 @@ with launch_simulation(env_cfg, args):
         while len(episodes) < args.episodes:
             dist, ang = mdp.tcp_grasp_error(uenv)
             progress = mdp.mechanism_progress(uenv)
-            opened = mdp.succeeded(uenv)
             stats["reached"] |= dist < mdp.HOLD_DIST
             held = mdp.held(uenv)
             first_hold = held & stats["grasp_wrist"].isnan()
@@ -228,19 +232,21 @@ with launch_simulation(env_cfg, args):
                 first_hold, arm_ids[wrist_col]
             ]
             stats["grasped"] |= held
-            stats["opened_any"] |= opened
             pinched = mdp.lever_gripped(uenv)
             stats["pinched"] |= pinched
-            stats["opened_pinched"] |= pinched & opened
             stats["pinch_steps"] += pinched.float()
+            if not stages:
+                opened = mdp.succeeded(uenv)
+                stats["opened_any"] |= opened
+                stats["opened_pinched"] |= pinched & opened
+                credited = opened & mdp.opening_credited(uenv, held, stats["grasped"])
+                new = credited & ~stats["success"]
+                stats["t_success"][new] = step_count[new] * dt
+                stats["success"] |= credited
             stats["clear"] = mdp.released_and_clear(uenv)
             stats["end_progress"] = progress.clone()
             stats["end_tcp_dist"] = dist.clone()
             stats["end_pad_force"] = mdp.pad_force(uenv).max(dim=-1).values
-            credited = opened & mdp.opening_credited(uenv, held, stats["grasped"])
-            new = credited & ~stats["success"]
-            stats["t_success"][new] = step_count[new] * dt
-            stats["success"] |= credited
             stats["max_progress"] = torch.maximum(stats["max_progress"], progress)
             turning = held & (progress > 0.05) & (progress < 0.95)
             stats["turn_rate_sum"] += mdp.mechanism_state(uenv)[:, 1].abs() * turning
@@ -331,6 +337,15 @@ with launch_simulation(env_cfg, args):
                 policy.reset(dones)
             step_count += 1
             total_steps += 1
+            if stages:
+                stage = uenv.extras["stage_reached"]
+                solved = stage == len(stages)
+                new = solved & ~stats["success"]
+                stats["t_success"][new] = step_count[new] * dt
+                stats["success"] |= solved
+                stats["stage_reached"].copy_(stage)
+                stats["end_progress"] = stage / len(stages)
+                stats["max_progress"] = stats["end_progress"]
             invalid = uenv.termination_manager.get_term("invalid")
             collided = torch.zeros_like(invalid)
             if "arm_collision" in uenv.termination_manager.active_terms:
@@ -344,7 +359,8 @@ with launch_simulation(env_cfg, args):
                             "start_s": env0_start * dt,
                             "end_s": total_steps * dt,
                             "success": bool(stats["success"][0]),
-                            "complete": bool(stats["success"][0] and stats["clear"][0]),
+                            "complete": bool(stats["success"][0])
+                            and (bool(stages) or bool(stats["clear"][0])),
                             "end_progress": float(stats["end_progress"][0]),
                             "end_tcp_dist_m": float(stats["end_tcp_dist"][0]),
                         }
@@ -354,9 +370,14 @@ with launch_simulation(env_cfg, args):
                 episodes.append(
                     {
                         "success": bool(stats["success"][i]),
-                        "opened_any": bool(stats["opened_any"][i]),
+                        **(
+                            {"stage_reached": int(stats["stage_reached"][i])} if stages
+                            else {
+                                "opened_any": bool(stats["opened_any"][i]),
+                                "opened_pinched": bool(stats["opened_pinched"][i]),
+                            }
+                        ),
                         "pinched": bool(stats["pinched"][i]),
-                        "opened_pinched": bool(stats["opened_pinched"][i]),
                         "pinch_s": float(stats["pinch_steps"][i] * dt),
                         "released_clear_at_end": bool(stats["clear"][i]),
                         "end_progress": float(stats["end_progress"][i]),
@@ -522,6 +543,9 @@ summary = {
         "ci95_halfwidth": 1.96 * t_std / math.sqrt(len(times)) if len(times) > 1 else float("nan"),
     },
     "stage_rates": {
+        label: sum(e["stage_reached"] >= i for e in episodes) / n
+        for i, label in enumerate(stages, 1)
+    } if stages else {
         "reached": sum(e["reached"] for e in episodes) / n,
         "grasped": sum(e["grasped"] for e in episodes) / n,
         "opened_held": successes / n,
@@ -594,24 +618,27 @@ if args.video:
             f" (end progress {e['end_progress']:.2f},"
             f" TCP {e['end_tcp_dist_m']:.3f} m from the target)"
         )
-stages = summary["stage_rates"]
+rates = summary["stage_rates"]
 sq, lat = summary["pad_squeeze_n_p50_p99"], summary["pad_lateral_n_p50_p99"]
 print(f"\n=== {args.task} | {os.path.basename(source)} ===")
 print(f"success      {successes}/{n} = {successes / n:.1%}  (95% Wilson [{lo:.1%}, {hi:.1%}])")
 print(f"reliability  >= {reliability:.1%} at 95% confidence (Clopper-Pearson)")
 print(f"time         {t_mean:.2f} +/- {t_std:.2f} s to goal")
-print(
-    f"stages       reached {stages['reached']:.1%}"
-    f" | {'contacted' if pushing else 'grasped'} {stages['grasped']:.1%}"
-    f" | goal credited {stages['opened_held']:.1%} (any means {stages['opened_any']:.1%})"
-    f" | clear at end {stages['released_clear_at_end']:.1%}"
-)
-print(f"complete     {stages['complete']:.1%} (goal credited, then clear at the end)")
-if not pushing:
+if stages:
+    print("stage rates  " + " | ".join(f"{label} {rate:.1%}" for label, rate in rates.items()))
+else:
     print(
-        f"pinch        pinched {stages['pinched']:.1%} | opened while pinching"
-        f" {stages['opened_pinched']:.1%} | mean {summary['mean_pinch_s']:.2f} s pinched"
+        f"stages       reached {rates['reached']:.1%}"
+        f" | {'contacted' if pushing else 'grasped'} {rates['grasped']:.1%}"
+        f" | goal credited {rates['opened_held']:.1%} (any means {rates['opened_any']:.1%})"
+        f" | clear at end {rates['released_clear_at_end']:.1%}"
     )
+    print(f"complete     {rates['complete']:.1%} (goal credited, then clear at the end)")
+    if not pushing:
+        print(
+            f"pinch        pinched {rates['pinched']:.1%} | opened while pinching"
+            f" {rates['opened_pinched']:.1%} | mean {summary['mean_pinch_s']:.2f} s pinched"
+        )
 print(
     f"progress     mean max {summary['mean_max_progress']:.3f}"
     f" | peak pad force {summary['max_pad_force_n']:.1f} N"
